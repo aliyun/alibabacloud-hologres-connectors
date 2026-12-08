@@ -36,7 +36,8 @@ public class ProcessBar {
         public long getSpeedSinceLast() {
             long now = System.currentTimeMillis();
             long curCount = count.get();
-            long rate = (curCount - lastCount)  / (now - lastTimeMs);
+            long elapsedMs = now - lastTimeMs;
+            long rate = elapsedMs > 0 ? (curCount - lastCount) / elapsedMs : 0L;
             this.lastTimeMs = now;
             lastCount = curCount;
             return rate;
@@ -118,7 +119,7 @@ public class ProcessBar {
         Integer finishedCount = this.finishCount.get();
         Integer succeccedCount = this.successCount.get();
         Integer failedCount = this.failedCount.get();
-        Integer percent = finishedCount *100 / this.totalCount;
+        Integer percent = this.totalCount > 0 ? finishedCount * 100 / this.totalCount : 100;
 
         StringBuilder tableSpeedStrBuilder = new StringBuilder();
         if (!tableToMeters.isEmpty()) {
@@ -134,8 +135,10 @@ public class ProcessBar {
 
         long now = System.currentTimeMillis();
         long curTotalBytes = this.totalBytes.get();
-        long curSpeed = (curTotalBytes - lastTotalBytes)  / (now - lastPrintTimeMs);
-        long avgSpeed = curTotalBytes / (now - startTimeMs);
+        long deltaMs = now - lastPrintTimeMs;
+        long totalElapsedMs = now - startTimeMs;
+        long curSpeed = deltaMs > 0 ? (curTotalBytes - lastTotalBytes) / deltaMs : 0L;
+        long avgSpeed = totalElapsedMs > 0 ? curTotalBytes / totalElapsedMs : 0L;
         this.lastPrintTimeMs = now;
         lastTotalBytes = curTotalBytes;
 
