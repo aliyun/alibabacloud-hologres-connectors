@@ -7,9 +7,10 @@ import com.alibaba.hologres.client.model.*;
 import com.alibaba.hologres.shipper.HoloDBShipper;
 import com.alibaba.hologres.shipper.generic.AbstractTable;
 
+import java.io.BufferedOutputStream;
 import java.io.IOException;
-import java.io.PipedInputStream;
-import java.io.PipedOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.io.PrintStream;
 import java.sql.*;
 import java.util.*;
@@ -298,10 +299,12 @@ public class HoloTable extends AbstractTable {
         }
     }
 
-    public void scanTableData(final PipedOutputStream os) {
+    public void scanTableData(final OutputStream os) throws Exception {
         LOGGER.info("Starting scanning data of table "+tableName);
         int THRESHOLD = 100000;
-        try (final PrintStream ps = new PrintStream(os)){
+        Throwable primary = null;
+        try {
+            final PrintStream ps = new PrintStream(new BufferedOutputStream(os, 256 * 1024), false);
             TableSchema tableSchema = client.getTableSchema(tableName);
             int rowCount = client.sql(conn -> {
                 int ret;
@@ -320,6 +323,10 @@ public class HoloTable extends AbstractTable {
                         Record record = rs.getRecord();
                         ps.println(Arrays.toString(record.getValues()).replace("[", "").replace("]", "").replace("null", "N").trim());
                     }
+                }
+                ps.flush();
+                if (ps.checkError()) {
+                    throw new IOException("Failed writing scanned data for table " + tableName);
                 }
                 LOGGER.info("Finished scanning data of table "+tableName);
                 return;
@@ -359,24 +366,40 @@ public class HoloTable extends AbstractTable {
                 }).get();
                 LOGGER.info(String.format("scan table %s shard %d finished", tableName, shard));
             }
-
-        } catch (Exception e) {
-            LOGGER.error(String.format("Scan data in table %s failed.", tableName), e);
+            ps.flush();
+            if (ps.checkError()) {
+                throw new IOException("Failed writing scanned data for table " + tableName);
+            }
+        } catch (Throwable t) {
+            primary = t;
+            if (t instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            LOGGER.error(String.format("Scan data in table %s failed.", tableName), t);
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw (Error) t;
         } finally {
             try {
                 os.close();
             } catch (IOException e) {
-                LOGGER.error("Failed closing PipedOutputStream", e);
+                LOGGER.error("Failed closing OutputStream", e);
+                if (primary != null) {
+                    primary.addSuppressed(e);
+                } else {
+                    throw e;
+                }
             }
         }
-
     }
 
-    public void readTableData(PipedOutputStream os, int startShard, int endShard) {
+    public void readTableData(OutputStream os, int startShard, int endShard) throws Exception {
         if(version.getMajorVersion() == 0 && version.getMinorVersion() <= 5) {
             scanTableData(os);
             return;
         }
+        Throwable primary = null;
         try {
             TableSchema tableSchema = client.getTableSchema(tableName);
             ExportContext exportContext;
@@ -384,27 +407,39 @@ public class HoloTable extends AbstractTable {
                 exportContext = client.exportData(Exporter.newBuilder(tableSchema).setOutputStream(os).build());
             else
                 exportContext = client.exportData(Exporter.newBuilder(tableSchema).setShardRange(startShard, endShard).setOutputStream(os).build());
-            while (!exportContext.getRowCount().isDone()) {
-                Thread.sleep(5000L);
-            }
-            //throw if has exception
+            //block until finished and throw if has exception
             exportContext.getRowCount().get();
+            os.flush();
             if(startShard == -1)
                 LOGGER.info(String.format("Read table %s done", tableName));
             else
                 LOGGER.info(String.format("Read table %s from shard %d to %d done", tableName, startShard, endShard));
-        } catch (Exception e) {
-            LOGGER.error("Failed reading data from table " + tableName, e);
+        } catch (Throwable t) {
+            primary = t;
+            if (t instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            LOGGER.error("Failed reading data from table " + tableName, t);
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw (Error) t;
         } finally {
             try {
                 os.close();
             } catch (IOException e) {
-                LOGGER.error("Failed closing PipedOutputStream", e);
+                LOGGER.error("Failed closing OutputStream", e);
+                if (primary != null) {
+                    primary.addSuppressed(e);
+                } else {
+                    throw e;
+                }
             }
         }
     }
 
-    public void writeTableData(PipedInputStream is, int startShard, int endShard) {
+    public void writeTableData(InputStream is, int startShard, int endShard) throws Exception {
+        Throwable primary = null;
         try {
             TableSchema tableSchema = client.getTableSchema(tableName);
             ImportContext importContext;
@@ -412,22 +447,32 @@ public class HoloTable extends AbstractTable {
                 importContext = client.importData(Importer.newBuilder(tableSchema).setInputStream(is).build());
             else
                 importContext = client.importData(Importer.newBuilder(tableSchema).setShardRange(startShard, endShard).setInputStream(is).build());
-            while (!importContext.getRowCount().isDone()) {
-                Thread.sleep(5000L);
-            }
-            //throw if has exception
+            //block until finished and throw if has exception
             importContext.getRowCount().get();
             if(startShard == -1)
                 LOGGER.info(String.format("Write table %s done", tableName));
             else
                 LOGGER.info(String.format("Write table %s from shard %d to %d done", tableName, startShard, endShard));
-        } catch (Exception e) {
-            LOGGER.error("Failed writing data to table " + tableName, e);
+        } catch (Throwable t) {
+            primary = t;
+            if (t instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+            LOGGER.error("Failed writing data to table " + tableName, t);
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw (Error) t;
         } finally {
             try {
                 is.close();
             }catch(IOException e) {
-                LOGGER.error("Failed closing PipedInputStream", e);
+                LOGGER.error("Failed closing InputStream", e);
+                if (primary != null) {
+                    primary.addSuppressed(e);
+                } else {
+                    throw e;
+                }
             }
         }
     }

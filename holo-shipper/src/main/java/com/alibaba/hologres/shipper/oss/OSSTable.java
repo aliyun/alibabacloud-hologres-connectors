@@ -74,55 +74,82 @@ public class OSSTable extends AbstractTable {
         OSSUtils.writeStringToFile(ossClient, bucketName, privFilePath, privInfo);
     }
 
-    public void readTableData(PipedOutputStream os, int startShard, int endShard) {
+    private static final int COPY_BUFFER_SIZE = 256 * 1024;
+
+    public void readTableData(OutputStream os, int startShard, int endShard) throws Exception {
         String dataFilePathSuffix = String.format("%d-%d.data", startShard, endShard);
         if(startShard == -1)
             dataFilePathSuffix = ".data";
-        List<String> dataFiles = new ArrayList<>();
-        ListObjectsRequest listObjectsRequest = new ListObjectsRequest(bucketName);
-        listObjectsRequest.setPrefix(tablePath);
-        ObjectListing listing = ossClient.listObjects(listObjectsRequest);
-        for (OSSObjectSummary objectSummary : listing.getObjectSummaries()) {
-            String dataFilePath = objectSummary.getKey();
-            if(dataFilePath.endsWith(dataFilePathSuffix)) {
-                dataFiles.add(dataFilePath);
-            }
-        }
+        Throwable primary = null;
         try {
+            List<String> dataFiles = new ArrayList<>();
+            ListObjectsRequest listObjectsRequest = new ListObjectsRequest(bucketName);
+            listObjectsRequest.setPrefix(tablePath);
+            ObjectListing listing = ossClient.listObjects(listObjectsRequest);
+            for (OSSObjectSummary objectSummary : listing.getObjectSummaries()) {
+                String dataFilePath = objectSummary.getKey();
+                if(dataFilePath.endsWith(dataFilePathSuffix)) {
+                    dataFiles.add(dataFilePath);
+                }
+            }
+            byte[] buffer = new byte[COPY_BUFFER_SIZE];
             for(String dataFilePath : dataFiles) {
                 OSSObject ossObject = ossClient.getObject(bucketName, dataFilePath);
                 try (InputStream fs = ossObject.getObjectContent()) {
-                    int data;
-                    while ((data = fs.read()) != -1)
-                        os.write(data);
+                    int bytesRead;
+                    while ((bytesRead = fs.read(buffer)) != -1) {
+                        os.write(buffer, 0, bytesRead);
+                    }
                 }
             }
+            os.flush();
             LOGGER.info(String.format("Read table %s done", tableName));
-        }catch(Exception e) {
-            LOGGER.error("Failed reading data from table " + tableName, e);
+        } catch (Throwable t) {
+            primary = t;
+            LOGGER.error("Failed reading data from table " + tableName, t);
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw (Error) t;
         } finally {
             try {
                 os.close();
             } catch (IOException e) {
-                LOGGER.error("Failed closing PipedOutputStream", e);
+                LOGGER.error("Failed closing OutputStream", e);
+                if (primary != null) {
+                    primary.addSuppressed(e);
+                } else {
+                    throw e;
+                }
             }
         }
     }
 
-    public void writeTableData(PipedInputStream is, int startShard, int endShard) {
+    public void writeTableData(InputStream is, int startShard, int endShard) throws Exception {
         String dataFilePath = String.format("%s%d-%d.data", tablePath, startShard, endShard);
         if(startShard == -1)
             dataFilePath = String.format("%sall.data", tablePath);
+        Throwable primary = null;
         try{
             ossClient.putObject(bucketName, dataFilePath, is);
             LOGGER.info(String.format("Write table %s done", tableName));
-        } catch(Exception e) {
-            LOGGER.error("Failed writing data to table " + tableName, e);
+        } catch (Throwable t) {
+            primary = t;
+            LOGGER.error("Failed writing data to table " + tableName, t);
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw (Error) t;
         } finally {
             try {
                 is.close();
             }catch(IOException e) {
-                LOGGER.error("Failed closing PipedInputStream", e);
+                LOGGER.error("Failed closing InputStream", e);
+                if (primary != null) {
+                    primary.addSuppressed(e);
+                } else {
+                    throw e;
+                }
             }
         }
     }

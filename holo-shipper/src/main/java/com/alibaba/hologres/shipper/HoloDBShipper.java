@@ -3,6 +3,7 @@ package com.alibaba.hologres.shipper;
 import com.alibaba.hologres.shipper.generic.AbstractDB;
 import com.alibaba.hologres.shipper.generic.AbstractTable;
 import com.alibaba.hologres.shipper.holo.HoloUtils;
+import com.alibaba.hologres.shipper.localstorage.LocalStorageTable;
 import com.alibaba.hologres.shipper.utils.CustomPipedInputStream;
 import com.alibaba.hologres.shipper.utils.ProcessBar;
 import com.alibaba.hologres.shipper.utils.TableInfo;
@@ -10,11 +11,18 @@ import com.alibaba.hologres.shipper.utils.TablesMeta;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.BufferedOutputStream;
+import java.io.Closeable;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.OutputStream;
 import java.io.PipedInputStream;
 import java.io.PipedOutputStream;
 import java.util.*;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class HoloDBShipper {
     public static final Logger LOGGER = LoggerFactory.getLogger(HoloDBShipper.class);
@@ -95,7 +103,7 @@ public class HoloDBShipper {
     }
 
     public List<String> shipTables(boolean restoreOwner, boolean restorePriv, List<String> tablesToShip, ExecutorService threadPoolForTable, ExecutorService threadPoolForShard, boolean shipData) {
-        List<String> failedTablesList = new ArrayList<>();
+        List<String> failedTablesList = Collections.synchronizedList(new ArrayList<>());
         final CountDownLatch latch = new CountDownLatch(tablesToShip.size());
         for(String table:tablesToShip) {
             threadPoolForTable.execute(new Runnable() {
@@ -127,6 +135,7 @@ public class HoloDBShipper {
                                         privInfo = privInfo.replace(HoloUtils.getTableNameWithQuotes(table), HoloUtils.getTableNameWithQuotes(sinkTableName));
                                         sinkTable.setPrivileges(privInfo);
                                     }
+                                    tableExists = true;
                                 }
                                 if(shipData) {
                                     meter.restart();
@@ -164,38 +173,35 @@ public class HoloDBShipper {
         return failedTablesList;
     }
 
-    public void shipTableData(AbstractTable sourceTable, AbstractTable sinkTable, ExecutorService threadPoolForShard, String tableName, ProcessBar.Meter tableMeter) {
+    public void shipTableData(AbstractTable sourceTable, AbstractTable sinkTable, ExecutorService threadPoolForShard, String tableName, ProcessBar.Meter tableMeter) throws Exception {
         Map<Integer, Integer> batches = sourceTable.getBatches(NUM_BATCH, sinkTable.getShardCount(), disableShardCopy);
         final CountDownLatch latch = new CountDownLatch(batches.size());
+        final AtomicReference<Throwable> firstError = new AtomicReference<>();
         for(int startShard : batches.keySet()) {
             int endShard = batches.get(startShard);
             threadPoolForShard.execute(new Runnable() {
                 public void run() {
-                    try {
-
-                        PipedOutputStream os = new PipedOutputStream();
-                        PipedInputStream is = new CustomPipedInputStream(tableMeter);
-                        is.connect(os);
-                        Thread exportThread = new Thread(new Runnable() {
-                            public void run() {
-                                sourceTable.readTableData(os, startShard, endShard);
-                            }
-                        });
-                        Thread importThread = new Thread(new Runnable() {
-                            public void run() {
-                                sinkTable.writeTableData(is, startShard, endShard);
-                            }
-                        });
+                    if (firstError.get() != null) {
+                        latch.countDown();
+                        return;
+                    }
+                    if (tableMeter != null) {
                         tableMeter.incrementParallelNum();
-                        exportThread.start();
-                        importThread.start();
-                        exportThread.join();
-                        importThread.join();
-                    } catch (Exception e) {
-                        LOGGER.error(String.format("Failed shipping table for table %s from shard %d to %d", tableName, startShard, endShard), e);
+                    }
+                    try {
+                        if (sinkTable instanceof LocalStorageTable) {
+                            shipShardDirectToLocal(sourceTable, (LocalStorageTable) sinkTable, startShard, endShard, tableName, tableMeter);
+                        } else {
+                            shipShardViaPipe(sourceTable, sinkTable, startShard, endShard, tableMeter);
+                        }
+                    } catch (Throwable t) {
+                        firstError.compareAndSet(null, t);
+                        LOGGER.error(String.format("Failed shipping table for table %s from shard %d to %d", tableName, startShard, endShard), t);
                     } finally {
                         latch.countDown();
-                        tableMeter.decrementParallelNum();
+                        if (tableMeter != null) {
+                            tableMeter.decrementParallelNum();
+                        }
                     }
                 }
             });
@@ -204,7 +210,175 @@ public class HoloDBShipper {
         try {
             latch.await();
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             LOGGER.error("Failed shipping data for table "+tableName, e);
+            throw e;
+        }
+        Throwable err = firstError.get();
+        if (err != null) {
+            if (err instanceof Exception) {
+                throw (Exception) err;
+            }
+            if (err instanceof Error) {
+                throw (Error) err;
+            }
+            throw new Exception("Failed shipping data for table " + tableName, err);
+        }
+    }
+
+    private void shipShardDirectToLocal(AbstractTable sourceTable, LocalStorageTable localSink, int startShard, int endShard, String tableName, ProcessBar.Meter tableMeter) throws Exception {
+        File dataFile = localSink.getDataFile(startShard, endShard);
+        File parent = dataFile.getParentFile();
+        if (parent != null) {
+            parent.mkdirs();
+        }
+        MeteredOutputStream meteredOut = new MeteredOutputStream(new FileOutputStream(dataFile), tableMeter);
+        OutputStream fileOut = new BufferedOutputStream(meteredOut, LocalStorageTable.IO_BUFFER_SIZE);
+        boolean success = false;
+        Throwable primary = null;
+        try {
+            sourceTable.readTableData(fileOut, startShard, endShard);
+            if (!meteredOut.isClosed()) {
+                fileOut.flush();
+            }
+            success = true;
+            LOGGER.info(String.format("Write table %s from shard %d to %d done", tableName, startShard, endShard));
+        } catch (Throwable t) {
+            primary = t;
+            if (t instanceof Exception) {
+                throw (Exception) t;
+            }
+            throw (Error) t;
+        } finally {
+            if (!meteredOut.isClosed()) {
+                try {
+                    fileOut.close();
+                } catch (IOException closeEx) {
+                    success = false;
+                    if (primary != null) {
+                        primary.addSuppressed(closeEx);
+                    } else {
+                        if (dataFile.exists() && !dataFile.delete()) {
+                            LOGGER.warn("Failed deleting incomplete data file {}", dataFile.getAbsolutePath());
+                        }
+                        throw closeEx;
+                    }
+                }
+            }
+            if (!success && dataFile.exists() && !dataFile.delete()) {
+                LOGGER.warn("Failed deleting incomplete data file {}", dataFile.getAbsolutePath());
+            }
+        }
+    }
+
+    private void shipShardViaPipe(AbstractTable sourceTable, AbstractTable sinkTable, int startShard, int endShard, ProcessBar.Meter tableMeter) throws Exception {
+        PipedOutputStream os = new PipedOutputStream();
+        PipedInputStream is = new CustomPipedInputStream(tableMeter);
+        is.connect(os);
+        AtomicReference<Throwable> exportError = new AtomicReference<>();
+        AtomicReference<Throwable> importError = new AtomicReference<>();
+        Thread exportThread = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    sourceTable.readTableData(os, startShard, endShard);
+                } catch (Throwable t) {
+                    exportError.set(t);
+                    closeQuietly(os);
+                }
+            }
+        });
+        Thread importThread = new Thread(new Runnable() {
+            public void run() {
+                try {
+                    sinkTable.writeTableData(is, startShard, endShard);
+                } catch (Throwable t) {
+                    importError.set(t);
+                    closeQuietly(is);
+                }
+            }
+        });
+        exportThread.start();
+        importThread.start();
+        try {
+            exportThread.join();
+            importThread.join();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            closeQuietly(os);
+            closeQuietly(is);
+            exportThread.interrupt();
+            importThread.interrupt();
+            throw e;
+        }
+        Throwable expErr = exportError.get();
+        Throwable impErr = importError.get();
+        Throwable root = expErr != null ? expErr : impErr;
+        if (root != null) {
+            if (expErr != null && impErr != null && impErr != expErr) {
+                root.addSuppressed(impErr);
+            }
+            if (root instanceof Exception) {
+                throw (Exception) root;
+            }
+            if (root instanceof Error) {
+                throw (Error) root;
+            }
+            throw new Exception(root);
+        }
+    }
+
+    private static void closeQuietly(Closeable closeable) {
+        if (closeable != null) {
+            try {
+                closeable.close();
+            } catch (IOException ignored) {
+            }
+        }
+    }
+
+    private static final class MeteredOutputStream extends OutputStream {
+        private final OutputStream delegate;
+        private final ProcessBar.Meter meter;
+        private boolean closed = false;
+
+        MeteredOutputStream(OutputStream delegate, ProcessBar.Meter meter) {
+            this.delegate = delegate;
+            this.meter = meter;
+        }
+
+        boolean isClosed() {
+            return closed;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            delegate.write(b);
+            if (meter != null) {
+                meter.mark(1L);
+            }
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            delegate.write(b, off, len);
+            if (len > 0 && meter != null) {
+                meter.mark(len);
+            }
+        }
+
+        @Override
+        public void flush() throws IOException {
+            if (!closed) {
+                delegate.flush();
+            }
+        }
+
+        @Override
+        public void close() throws IOException {
+            if (!closed) {
+                closed = true;
+                delegate.close();
+            }
         }
     }
 
